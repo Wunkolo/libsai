@@ -456,6 +456,18 @@ std::vector<std::byte> ConvertJssfToJpeg(
 )
 {
 
+	if( JssfWidth == 0 || JssfHeight == 0
+		|| (JssfChannels != 1 && JssfChannels != 3) )
+	{
+		return {};
+	}
+
+	const std::size_t QuantTableBytes = (JssfChannels > 1 ? 128u : 64u);
+	if( JssfBytes.size_bytes() < QuantTableBytes )
+	{
+		return {};
+	}
+
 	// Extract the JPEG data into a standard JPEG stream while decoding
 	std::vector<std::byte> JpegData;
 	const auto PushJpegBytes = [&](std::span<const std::byte> Data) -> void {
@@ -476,12 +488,11 @@ std::vector<std::byte> ConvertJssfToJpeg(
 	const std::span<const std::byte, 64> JssfLumaQuant = JssfBytes.first<64>();
 	JssfBytes                                          = JssfBytes.subspan(64);
 
-	// Preemptively read the next quant table, but don't move the stream forward
-	// if we're not an actually colored image
-	const std::span<const std::byte, 64> JssChromaQuant = JssfBytes.first<64>();
+	std::span<const std::byte> JssChromaQuant{};
 	if( JssfChannels > 1 )
 	{
-		JssfBytes = JssfBytes.subspan(64);
+		JssChromaQuant = JssfBytes.first<64>();
+		JssfBytes      = JssfBytes.subspan(64);
 	}
 
 	// DQT - Define quantization table
@@ -571,10 +582,11 @@ std::vector<std::byte> ConvertJssfToJpeg(
 	};
 	// DHT - Define Huffman table
 	PushJpegData16(0xFF'C4);
-	PushJpegData16(
-		2 + sizeof(HuffmanLut0) + sizeof(HuffmanLut1) + sizeof(HuffmanLut2)
-		+ sizeof(HuffmanLut3)
-	); // Length
+	const std::uint16_t DhtLength = static_cast<std::uint16_t>(
+		2 + sizeof(HuffmanLut0) + sizeof(HuffmanLut1)
+		+ (JssfChannels > 1 ? (sizeof(HuffmanLut2) + sizeof(HuffmanLut3)) : 0)
+	);
+	PushJpegData16(DhtLength); // Length
 	PushJpegBytes(std::as_bytes(std::span(HuffmanLut0)));
 	PushJpegBytes(std::as_bytes(std::span(HuffmanLut1)));
 	if( JssfChannels > 1 )
@@ -585,17 +597,17 @@ std::vector<std::byte> ConvertJssfToJpeg(
 
 	// SOF0 - Start of frame(Baseline DCT)
 	PushJpegData16(0xFF'C0);
-	PushJpegData16(8 + (JssfChannels * 3));
-	PushJpegData8(0x8);          // Precision
-	PushJpegData16(JssfHeight);  // Height
-	PushJpegData16(JssfWidth);   // Width
-	PushJpegData8(JssfChannels); // Channels
+	PushJpegData16(static_cast<std::uint16_t>(8 + (JssfChannels * 3)));
+	PushJpegData8(0x8);                            // Precision
+	PushJpegData16(JssfHeight);                    // Height
+	PushJpegData16(JssfWidth);                     // Width
+	PushJpegData8(static_cast<std::uint8_t>(JssfChannels)); // Channels
 
 	for( std::size_t ChannelIndex = 0; ChannelIndex < JssfChannels;
 		 ++ChannelIndex )
 	{
 		// Component Id
-		PushJpegData8(ChannelIndex + 1);
+		PushJpegData8(static_cast<std::uint8_t>(ChannelIndex + 1));
 
 		// Sampling Factor
 		// Might need to be Y:0x22 Cb:0x11 Cr:0x11?
@@ -603,7 +615,7 @@ std::vector<std::byte> ConvertJssfToJpeg(
 
 		// Quantization Table Index
 		// Should be Y:0 Cb:1 Cr:1
-		PushJpegData8(ChannelIndex != 0);
+		PushJpegData8(ChannelIndex != 0 ? 1 : 0);
 	}
 
 	// DRI - Define restart interval
@@ -611,17 +623,19 @@ std::vector<std::byte> ConvertJssfToJpeg(
 	PushJpegData16(0x0004); // Length
 	// Number of MCUs between RSTn markers
 	// These are 8x8 tiles, so be sure to round up
-	PushJpegData16((JssfWidth + 7) / 8);
+	PushJpegData16(
+		static_cast<std::uint16_t>((static_cast<std::size_t>(JssfWidth) + 7u) / 8u)
+	);
 
 	// SOS - Start of scan
 	PushJpegData16(0xFF'DA);
-	PushJpegData16(6 + (JssfChannels * 2)); // Length
-	PushJpegData8(JssfChannels);            // Components
+	PushJpegData16(static_cast<std::uint16_t>(6 + (JssfChannels * 2))); // Length
+	PushJpegData8(static_cast<std::uint8_t>(JssfChannels));             // Components
 	for( std::size_t ChannelIndex = 0; ChannelIndex < JssfChannels;
 		 ++ChannelIndex )
 	{
 		// Component Id
-		PushJpegData8(ChannelIndex + 1);
+		PushJpegData8(static_cast<std::uint8_t>(ChannelIndex + 1));
 
 		// Huffman Table index
 		// Should be Y:0x00 Cb:0x11 Cr:0x11
@@ -636,12 +650,34 @@ std::vector<std::byte> ConvertJssfToJpeg(
 	PushJpegData8(0x0'0);
 
 	// Each row of MCU is made of 8x8 tiles, rounded up
-	const std::size_t McuCount = (JssfHeight + 7) / 8;
+	const std::size_t McuCount
+		= (static_cast<std::size_t>(JssfHeight) + 7u) / 8u;
 	for( std::size_t McuRowIndex = 0; McuRowIndex < McuCount; ++McuRowIndex )
 	{
-		// Length of the MCU bit stream
-		const std::uint16_t McuRowSize = ReadType<std::uint16_t>(JssfBytes);
-		assert(JssfBytes.size_bytes() >= McuRowSize);
+		if( JssfBytes.size_bytes() < sizeof(std::uint16_t) )
+		{
+			return {};
+		}
+
+		// Length of the MCU bit stream. Rows larger than 0x7FFF bytes use a
+		// 4-byte length whose first u16 has bit 15 (0x8000) set.
+		const std::uint16_t FirstWord  = ReadType<std::uint16_t>(JssfBytes);
+		std::uint32_t       McuRowSize = FirstWord;
+		if( (FirstWord & 0x8000u) != 0u )
+		{
+			if( JssfBytes.size_bytes() < sizeof(std::uint16_t) )
+			{
+				return {};
+			}
+			const std::uint16_t LowWord = ReadType<std::uint16_t>(JssfBytes);
+			McuRowSize
+				= (static_cast<std::uint32_t>(FirstWord & 0x7FFFu) << 16)
+				| LowWord;
+		}
+		if( JssfBytes.size_bytes() < McuRowSize )
+		{
+			return {};
+		}
 
 		// Entropy encoded data
 		const std::span<const std::byte> McuData = JssfBytes.first(McuRowSize);
@@ -654,7 +690,9 @@ std::vector<std::byte> ConvertJssfToJpeg(
 		// RSTm - Restart with modulo
 		if( McuRowIndex < (McuCount - 1) )
 		{
-			PushJpegData16(0xFF'D0 | (McuRowIndex & 0b111));
+			PushJpegData16(
+				static_cast<std::uint16_t>(0xFF'D0u | (McuRowIndex & 0b111u))
+			);
 		}
 	}
 
@@ -667,6 +705,14 @@ std::vector<std::byte> ConvertJssfToJpeg(
 std::tuple<std::vector<std::byte>, std::uint32_t, std::uint32_t>
 	ExtractJssfToJpeg(std::span<const std::byte> JssfTableData)
 {
+	constexpr std::size_t MinJssfHeaderSize
+		= (sizeof(std::uint32_t) * 2) + sizeof(sai2::BlobDataType)
+		+ (sizeof(std::uint16_t) * 3);
+	if( JssfTableData.size_bytes() < MinJssfHeaderSize )
+	{
+		return std::make_tuple(std::vector<std::byte>{}, 0u, 0u);
+	}
+
 	const std::uint32_t Width  = ReadType<std::uint32_t>(JssfTableData);
 	const std::uint32_t Height = ReadType<std::uint32_t>(JssfTableData);
 	(void)Width;
@@ -674,10 +720,10 @@ std::tuple<std::vector<std::byte>, std::uint32_t, std::uint32_t>
 
 	const sai2::BlobDataType Format
 		= ReadType<sai2::BlobDataType>(JssfTableData);
-	assert(Format == sai2::BlobDataType::Jssf);
-
-	const std::size_t JssfDataSize = JssfTableData.size_bytes();
-	(void)JssfDataSize;
+	if( Format != sai2::BlobDataType::Jssf )
+	{
+		return std::make_tuple(std::vector<std::byte>{}, 0u, 0u);
+	}
 
 	const std::uint16_t JssfWidth    = ReadType<std::uint16_t>(JssfTableData);
 	const std::uint16_t JssfHeight   = ReadType<std::uint16_t>(JssfTableData);
@@ -688,7 +734,7 @@ std::tuple<std::vector<std::byte>, std::uint32_t, std::uint32_t>
 
 	if( JpegData.empty() )
 	{
-		return std::make_tuple(std::vector<std::byte>{}, 0, 0);
+		return std::make_tuple(std::vector<std::byte>{}, 0u, 0u);
 	}
 
 	return std::make_tuple(std::move(JpegData), JssfWidth, JssfHeight);

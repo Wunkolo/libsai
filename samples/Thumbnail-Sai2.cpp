@@ -34,12 +34,15 @@ bool IterateCanvasItem(
 	const std::filesystem::path& FilePath,
 	const std::filesystem::path& DestPath,
 	const sai2::CanvasHeader& Header,
-	const sai2::CanvasEntry& TableEntry, std::span<const std::byte> Bytes
+	const sai2::CanvasEntry& TableEntry, std::span<const std::byte> Bytes,
+	bool& OutSuccess
 )
 {
+	(void)FilePath;
 	std::printf(
-		"%.4s:%08X @ %016lX\n", reinterpret_cast<const char*>(&TableEntry.Type),
-		TableEntry.LayerID, TableEntry.BlobsOffset
+		"%.4s:%08X @ %016llX\n", reinterpret_cast<const char*>(&TableEntry.Type),
+		TableEntry.LayerID,
+		static_cast<unsigned long long>(TableEntry.BlobsOffset)
 	);
 
 	switch( TableEntry.Type )
@@ -50,7 +53,7 @@ bool IterateCanvasItem(
 			!std::get<0>(JpegStream).empty() )
 		{
 			// Decode jpeg stream
-			const auto JpegData = std::get<0>(JpegStream);
+			const auto& JpegData = std::get<0>(JpegStream);
 
 			// Decode jpeg data into RGBA8
 			int      JpegWidth       = 0;
@@ -63,20 +66,27 @@ bool IterateCanvasItem(
 			);
 			if( JpegDecodedData == nullptr )
 			{
+				std::printf(
+					"Failed to decode JSSF JPEG stream: %s\n",
+					stbi_failure_reason()
+				);
 				return false;
 			}
 
 			// Write decoded pixel data into a png
-			stbi_write_png(
+			OutSuccess = stbi_write_png(
 				DestPath.string().c_str(), JpegWidth, JpegHeight, 4,
 				JpegDecodedData, 0
-			);
+			) != 0;
 
 			stbi_image_free(JpegDecodedData);
 		}
+		else
+		{
+			std::puts("Failed to extract JSSF thumbnail.");
+		}
 		// Quit at the first thumbnail
 		return false;
-		break;
 	}
 	case sai2::CanvasDataType::ThumbnailLossless:
 	{
@@ -100,14 +110,17 @@ bool IterateCanvasItem(
 				Pixel = (Pixel & 0xFF'00'FF'00) | R | (std::uint32_t(B) << 16);
 			}
 
-			stbi_write_png(
+			OutSuccess = stbi_write_png(
 				DestPath.string().c_str(), std::get<1>(Extracted),
 				std::get<2>(Extracted), 4, ThumbnailImage.data(), 0
-			);
+			) != 0;
+		}
+		else
+		{
+			std::puts("Failed to extract DPCM thumbnail.");
 		}
 		// Quit at the first thumbnail
 		return false;
-		break;
 	}
 	default:
 	{
@@ -144,23 +157,44 @@ int main(int argc, char* argv[])
 	}
 	const std::uintmax_t FileSize = std::filesystem::file_size(FilePath);
 
-	std::ifstream          File(FilePath);
+	std::ifstream          File(FilePath, std::ios::binary);
 	std::vector<std::byte> FileData(FileSize);
 
 	if( File.is_open() )
 	{
-		File.read(reinterpret_cast<char*>(FileData.data()), FileSize);
+		File.read(
+			reinterpret_cast<char*>(FileData.data()),
+			static_cast<std::streamsize>(FileSize)
+		);
+		const std::streamsize BytesRead = File.gcount();
 		File.close();
 
-		const auto CanvasDataProc = [&FilePath, &DestPath](
+		if( BytesRead < 0
+			|| static_cast<std::uintmax_t>(BytesRead) != FileSize )
+		{
+			std::printf(
+				"Incomplete read of %s (%lld/%llu bytes)\n",
+				FilePath.string().c_str(), static_cast<long long>(BytesRead),
+				static_cast<unsigned long long>(FileSize)
+			);
+			return EXIT_FAILURE;
+		}
+
+		bool Extracted = false;
+		const auto CanvasDataProc = [&FilePath, &DestPath, &Extracted](
 										const sai2::CanvasHeader& Header,
 										const sai2::CanvasEntry& TableEntry,
 										std::span<const std::byte> Bytes
 									) {
-			return IterateCanvasItem(FilePath, DestPath, Header, TableEntry, Bytes);
+			return IterateCanvasItem(
+				FilePath, DestPath, Header, TableEntry, Bytes, Extracted
+			);
 		};
 
-		sai2::IterateCanvasData(FileData, CanvasDataProc);
+		if( !sai2::IterateCanvasData(FileData, CanvasDataProc) || !Extracted )
+		{
+			return EXIT_FAILURE;
+		}
 	}
 	else
 	{
