@@ -14,26 +14,60 @@ namespace sai2
 {
 using namespace sai;
 
+enum class CanvasColorMode : std::uint8_t
+{
+	Rgb       = 0, // 16-bit/ch BGRA (4 ch, 8 B/px, 0x2000 B/32x32 tile)
+	Grayscale = 1, // 16-bit/ch Gray+Alpha (2 ch, 4 B/px, 0x1000 B/32x32 tile)
+};
+
+enum class CanvasSizeUnit : std::uint8_t
+{
+	Pixels = 0, // 0 decimal places
+	Inches = 1, // 3 decimal places
+	Cm     = 2, // 2 decimal places
+	Mm     = 3, // 1 decimal place
+};
+
+enum class CanvasResolutionUnit : std::uint8_t
+{
+	PixelsPerInch = 0, // dpi (0 decimal places)
+	PixelsPerCm   = 1, // dpcm (1 decimal place)
+};
+
+const char* CanvasColorModeName(CanvasColorMode Mode);
+const char* CanvasSizeUnitName(CanvasSizeUnit Unit);
+const char* CanvasResolutionUnitName(CanvasResolutionUnit Unit);
+
 struct CanvasHeader
 {
 	// "SAI-CANVAS-TYPE0"
 	std::array<char, 16> Identifier;
 
-	std::uint8_t Flags0;
+	// +0x10: canvas color mode (0 = RGB, 1 = Grayscale; validated <= 1)
+	CanvasColorMode ColorMode;
 
-	// & 0x7 seems to indicate if thumbnail has transparency
+	// +0x11: low 3 bits: 0 = transparent canvas, 1 = opaque canvas;
+	// high nibble: backdrop style (transparent 0x00..0x40; opaque 0x01 white,
+	// 0x11 black, 0x21 custom CanvasBackgroundColor)
 	std::uint8_t CanvasBackgroundFlags;
 
-	std::uint8_t Flags2;
-	std::uint8_t Flags3;
+	// +0x12: canvas size display unit (0..3; > 3 resets to Pixels)
+	CanvasSizeUnit SizeUnit;
+	// +0x13: printing resolution display unit (0..1; > 1 resets to PixelsPerInch)
+	CanvasResolutionUnit ResolutionUnit;
 
 	std::uint32_t Width;
 	std::uint32_t Height;
+	// +0x1C: 16.16 fixed-point pixels/cm regardless of ResolutionUnit
+	// (default 72 dpi = 72 / 2.54 * 65536 = 0x001C58B1; max 0x27100000 = 10000 px/cm)
 	std::uint32_t PrintingResolution;
 	std::uint32_t TableCount;
 	std::uint32_t SelectedLayer;
-	std::uint64_t UnknownA;
-	std::uint64_t UnknownB;
+	// +0x28..+0x37: active ruler / selection-source layer IDs (0 = none)
+	std::uint32_t ActivePerspectiveLayerID; // +0x28: active "pers" layer (also "vaid" in rsel)
+	std::uint32_t SelectionSourceLayerID;   // +0x2C: "Selection Source" (Layer_ExtSrc) layer
+	std::uint32_t ActiveGridLayerID;        // +0x30: active "grid" layer (also "pgid" in rsel)
+	std::uint32_t ActiveSymmetryLayerID;    // +0x34: active "symm" layer (also "syid" in rsel)
 	std::uint32_t CanvasBackgroundColor;
 
 	// "norm"/"vivd"/"deep"/"mult"/"ver1"

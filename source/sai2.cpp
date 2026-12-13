@@ -127,6 +127,49 @@ inline Pixel16Bpc SubSaturated16Bpc(const Pixel16Bpc A, const Pixel16Bpc B)
 namespace sai2
 {
 
+const char* CanvasColorModeName(CanvasColorMode Mode)
+{
+	switch( Mode )
+	{
+	case CanvasColorMode::Rgb:
+		return "rgb";
+	case CanvasColorMode::Grayscale:
+		return "gray";
+	default:
+		return "?";
+	}
+}
+
+const char* CanvasSizeUnitName(CanvasSizeUnit Unit)
+{
+	switch( Unit )
+	{
+	case CanvasSizeUnit::Pixels:
+		return "px";
+	case CanvasSizeUnit::Inches:
+		return "in";
+	case CanvasSizeUnit::Cm:
+		return "cm";
+	case CanvasSizeUnit::Mm:
+		return "mm";
+	default:
+		return "?";
+	}
+}
+
+const char* CanvasResolutionUnitName(CanvasResolutionUnit Unit)
+{
+	switch( Unit )
+	{
+	case CanvasResolutionUnit::PixelsPerInch:
+		return "px/in";
+	case CanvasResolutionUnit::PixelsPerCm:
+		return "px/cm";
+	default:
+		return "?";
+	}
+}
+
 bool IterateCanvasData(
 	const std::span<const std::byte>     FileData,
 	const std::function<CanvasDataProcT> CanvasDataProc
