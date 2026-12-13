@@ -823,4 +823,526 @@ std::tuple<std::vector<std::byte>, std::uint32_t, std::uint32_t>
 	return std::make_tuple(std::move(NewImage), Width, Height);
 }
 
+bool ParseLayerDescriptor(
+	std::span<const std::byte> Blob, LayerDescriptor& Out,
+	std::span<const std::byte>* LayerRecords
+)
+{
+	if( Blob.size_bytes() < sizeof(LayerDescriptor) )
+	{
+		return false;
+	}
+
+	const LayerDescriptor& Header
+		= *reinterpret_cast<const LayerDescriptor*>(Blob.data());
+
+	// Must start with the "layr" tag
+	if( Header.Type != CanvasDataType::Layer )
+	{
+		return false;
+	}
+
+	Out = Header;
+
+	if( LayerRecords != nullptr )
+	{
+		*LayerRecords = Blob.subspan(sizeof(LayerDescriptor));
+	}
+
+	return true;
+}
+
+std::uint32_t LayerTypeTag(LayerType Type)
+{
+	switch( Type )
+	{
+	case LayerType::Mask:
+		return TagLE("mask");
+	case LayerType::LayerMask:
+		return TagLE("lmsk");
+	case LayerType::Folder:
+		return TagLE("fold");
+	case LayerType::Pattern:
+		return TagLE("patt");
+	case LayerType::Linework:
+		return TagLE("liwk");
+	case LayerType::Shape:
+		return TagLE("shap");
+	case LayerType::Text:
+		return TagLE("text");
+	case LayerType::NGrid:
+		return TagLE("ngrd");
+	case LayerType::Perspective:
+		return TagLE("pers");
+	case LayerType::Grid:
+		return TagLE("grid");
+	case LayerType::Symmetry:
+		return TagLE("symm");
+	case LayerType::Ruler:
+		return TagLE("rulr");
+	case LayerType::Normal:
+	case LayerType::Unknown:
+	default:
+		return TagLE("norm");
+	}
+}
+
+LayerType LayerTypeFromTag(std::uint32_t Tag)
+{
+	switch( Tag )
+	{
+	case TagLE("mask"):
+		return LayerType::Mask;
+	case TagLE("lmsk"):
+		return LayerType::LayerMask;
+	case TagLE("fold"):
+		return LayerType::Folder;
+	case TagLE("patt"):
+		return LayerType::Pattern;
+	case TagLE("liwk"):
+		return LayerType::Linework;
+	case TagLE("shap"):
+		return LayerType::Shape;
+	case TagLE("text"):
+		return LayerType::Text;
+	case TagLE("ngrd"):
+		return LayerType::NGrid;
+	case TagLE("pers"):
+		return LayerType::Perspective;
+	case TagLE("grid"):
+		return LayerType::Grid;
+	case TagLE("symm"):
+		return LayerType::Symmetry;
+	case TagLE("rulr"):
+		return LayerType::Ruler;
+	default:
+		return LayerType::Normal;
+	}
+}
+
+LayerType LayerTypeFromCode(std::uint8_t Code)
+{
+	switch( Code )
+	{
+	case 1:
+		return LayerType::Mask;
+	case 2:
+		return LayerType::LayerMask;
+	case 3:
+		return LayerType::Folder;
+	case 4:
+		return LayerType::Normal;
+	case 5:
+		return LayerType::Pattern;
+	case 6:
+		return LayerType::Linework;
+	case 7:
+		return LayerType::Shape;
+	case 8:
+		return LayerType::Text;
+	case 9:
+		return LayerType::NGrid;
+	case 10:
+		return LayerType::Perspective;
+	case 11:
+		return LayerType::Grid;
+	case 12:
+		return LayerType::Symmetry;
+	case 13:
+		return LayerType::Ruler;
+	default:
+		return LayerType::Unknown;
+	}
+}
+
+const char* LayerTypeName(LayerType Type)
+{
+	switch( Type )
+	{
+	case LayerType::Mask:
+		return "mask";
+	case LayerType::LayerMask:
+		return "lmsk";
+	case LayerType::Folder:
+		return "fold";
+	case LayerType::Normal:
+		return "norm";
+	case LayerType::Pattern:
+		return "patt";
+	case LayerType::Linework:
+		return "liwk";
+	case LayerType::Shape:
+		return "shap";
+	case LayerType::Text:
+		return "text";
+	case LayerType::NGrid:
+		return "ngrd";
+	case LayerType::Perspective:
+		return "pers";
+	case LayerType::Grid:
+		return "grid";
+	case LayerType::Symmetry:
+		return "symm";
+	case LayerType::Ruler:
+		return "rulr";
+	case LayerType::Unknown:
+	default:
+		return "?";
+	}
+}
+
+BintoneShape BintoneShapeFromTag(std::uint32_t ShapeTag)
+{
+	switch( ShapeTag )
+	{
+	case TagLE("grai"):
+		return BintoneShape::Grain;
+	case TagLE("diam"):
+		return BintoneShape::Diamond;
+	case TagLE("elli"):
+		return BintoneShape::Ellipse;
+	case TagLE("line"):
+		return BintoneShape::Line;
+	case TagLE("squa"):
+		return BintoneShape::Square;
+	case TagLE("cros"):
+		return BintoneShape::Cross;
+	case TagLE("roun"):
+	default:
+		return BintoneShape::Round;
+	}
+}
+
+const char* BintoneShapeName(BintoneShape Shape)
+{
+	switch( Shape )
+	{
+	case BintoneShape::Grain:
+		return "grai";
+	case BintoneShape::Diamond:
+		return "diam";
+	case BintoneShape::Ellipse:
+		return "elli";
+	case BintoneShape::Line:
+		return "line";
+	case BintoneShape::Square:
+		return "squa";
+	case BintoneShape::Cross:
+		return "cros";
+	case BintoneShape::Round:
+	default:
+		return "roun";
+	}
+}
+
+bool ParseFringeRecord(std::span<const std::byte> Data, FringeEffect& Out)
+{
+	if( Data.size_bytes() < sizeof(FringeEffect) )
+	{
+		return false;
+	}
+
+	std::memcpy(&Out, Data.data(), sizeof(FringeEffect));
+	return true;
+}
+
+bool ParseColBinRecord(std::span<const std::byte> Data, ColBinEffect& Out)
+{
+	if( Data.size_bytes() < sizeof(ColBinEffect) )
+	{
+		return false;
+	}
+
+	std::memcpy(&Out, Data.data(), sizeof(ColBinEffect));
+	return true;
+}
+
+bool ParseBintoneRecord(std::span<const std::byte> Data, BintoneEffect& Out)
+{
+	if( Data.size_bytes() < sizeof(BintoneEffect) )
+	{
+		return false;
+	}
+
+	std::memcpy(&Out, Data.data(), sizeof(BintoneEffect));
+	return true;
+}
+
+bool ParseLayerTextureRecord(
+	std::span<const std::byte> Data, LayerTextureEffect& Out
+)
+{
+	if( Data.size_bytes() < (sizeof(std::uint16_t) * 4) )
+	{
+		return false;
+	}
+
+	std::span<const std::byte> Bytes = Data;
+
+	Out              = LayerTextureEffect{};
+	Out.Strength     = ReadType<std::uint16_t>(Bytes);
+	Out.Scale        = ReadType<std::uint16_t>(Bytes);
+	Out.Invert       = ReadType<std::uint16_t>(Bytes) != 0;
+	const std::uint16_t Length = ReadType<std::uint16_t>(Bytes);
+
+	if( Length >= 0x100 )
+	{
+		return false;
+	}
+
+	if( Bytes.size_bytes() < std::size_t(Length) * sizeof(std::uint16_t) )
+	{
+		return false;
+	}
+
+	Out.Path.reserve(Length);
+	for( std::uint16_t i = 0; i < Length; ++i )
+	{
+		Out.Path.push_back(char16_t(ReadType<std::uint16_t>(Bytes)));
+	}
+
+	return true;
+}
+
+bool ParseLayerRecords(
+	std::span<const std::byte> Data, std::vector<LayerRecord>& Out
+)
+{
+	Out.clear();
+
+	std::span<const std::byte> Bytes = Data;
+	for( ;; )
+	{
+		if( Bytes.size_bytes() < sizeof(std::uint32_t) )
+		{
+			return false;
+		}
+
+		const std::uint32_t Tag = ReadType<std::uint32_t>(Bytes);
+
+		// Zero tag terminates the record stream
+		if( Tag == 0 )
+		{
+			return true;
+		}
+
+		if( Bytes.size_bytes() < sizeof(std::uint32_t) )
+		{
+			return false;
+		}
+
+		const std::uint32_t Size = ReadType<std::uint32_t>(Bytes);
+		if( Bytes.size_bytes() < Size )
+		{
+			return false;
+		}
+
+		LayerRecord Record;
+		Record.Tag  = Tag;
+		Record.Data = Bytes.first(Size);
+		Out.push_back(Record);
+
+		Bytes = Bytes.subspan(Size);
+	}
+}
+
+bool ParseLayerMask(std::span<const std::byte> Data, LayerMask& Out)
+{
+	if( Data.size_bytes() < sizeof(LayerMask) )
+	{
+		return false;
+	}
+
+	std::memcpy(&Out, Data.data(), sizeof(LayerMask));
+	return true;
+}
+
+bool ParseLayerMaskOrigin(std::span<const std::byte> Data, MaskOrigin& Out)
+{
+	if( Data.size_bytes() < sizeof(MaskOrigin) )
+	{
+		return false;
+	}
+
+	std::memcpy(&Out, Data.data(), sizeof(MaskOrigin));
+	return true;
+}
+
+bool ParseLayerMaskIds(
+	std::span<const std::byte> LmskData, std::vector<std::uint32_t>& Out
+)
+{
+	Out.clear();
+
+	LayerMask Mask{};
+	if( !ParseLayerMask(LmskData, Mask) )
+	{
+		return false;
+	}
+
+	Out.push_back(Mask.LayerID);
+	return true;
+}
+
+bool ParseLayerName(
+	std::span<const std::byte> NameData, std::u16string& Out
+)
+{
+	Out.clear();
+
+	if( NameData.size_bytes() < sizeof(std::uint16_t) )
+	{
+		return false;
+	}
+
+	std::span<const std::byte> Bytes  = NameData;
+	const std::uint16_t        Length = ReadType<std::uint16_t>(Bytes);
+
+	// sai2 stores at most 0xFF UTF-16 code units
+	if( Length >= 0x100 )
+	{
+		return false;
+	}
+
+	if( Bytes.size_bytes() < std::size_t(Length) * sizeof(std::uint16_t) )
+	{
+		return false;
+	}
+
+	Out.reserve(Length);
+	for( std::uint16_t i = 0; i < Length; ++i )
+	{
+		Out.push_back(char16_t(ReadType<std::uint16_t>(Bytes)));
+	}
+
+	return true;
+}
+
+std::u16string FormatLayerDisplayName(
+	std::u16string_view BaseName, std::uint32_t NameNumber
+)
+{
+	std::u16string Result(BaseName);
+	if( NameNumber == 0 )
+	{
+		return Result;
+	}
+
+	const bool Parenthesized
+		= (NameNumber & LayerNameNumberParenthesized) != 0;
+	const std::uint32_t Number = NameNumber & ~LayerNameNumberParenthesized;
+
+	const std::string Digits = std::to_string(Number);
+	Result.reserve(Result.size() + Digits.size() + (Parenthesized ? 2u : 0u));
+	if( Parenthesized )
+	{
+		Result.push_back(u'(');
+	}
+	for( char Ch : Digits )
+	{
+		Result.push_back(static_cast<char16_t>(Ch));
+	}
+	if( Parenthesized )
+	{
+		Result.push_back(u')');
+	}
+
+	return Result;
+}
+
+bool ParseFloatingRegion(
+	std::span<const std::byte> Data, FloatingRegion& Out
+)
+{
+	if( Data.size_bytes() < sizeof(FloatingRegion) )
+	{
+		return false;
+	}
+
+	Out = *reinterpret_cast<const FloatingRegion*>(Data.data());
+	return true;
+}
+
+bool ParseFloatingOrigin(
+	std::span<const std::byte> Data, FloatingOrigin& Out
+)
+{
+	if( Data.size_bytes() < sizeof(FloatingOrigin) )
+	{
+		return false;
+	}
+
+	Out = *reinterpret_cast<const FloatingOrigin*>(Data.data());
+	return true;
+}
+
+bool ParseMaskBlob(std::span<const std::byte> Blob, MaskBlob& Out)
+{
+	std::span<const std::byte> Bytes = Blob;
+
+	if( Bytes.size_bytes() < sizeof(MaskHeader) )
+	{
+		return false;
+	}
+
+	Out = MaskBlob{};
+	Out.Header = *reinterpret_cast<const MaskHeader*>(Bytes.data());
+	Bytes = Bytes.subspan(sizeof(MaskHeader));
+
+	// Records: {u32 tag; u32 size; size bytes payload}, zero tag terminates
+	for( ;; )
+	{
+		if( Bytes.size_bytes() < sizeof(std::uint32_t) )
+		{
+			return false;
+		}
+
+		const std::uint32_t Tag = ReadType<std::uint32_t>(Bytes);
+		if( Tag == 0 )
+		{
+			break;
+		}
+
+		if( Bytes.size_bytes() < sizeof(std::uint32_t) )
+		{
+			return false;
+		}
+		const std::uint32_t Size = ReadType<std::uint32_t>(Bytes);
+
+		if( Bytes.size_bytes() < Size )
+		{
+			return false;
+		}
+
+		MaskRecord Record;
+		Record.Tag  = Tag;
+		Record.Size = Size;
+		Record.Data = Bytes.first(Size);
+		Out.Records.push_back(Record);
+
+		if( Tag == TagLE("morg")
+			&& Record.Data.size_bytes() >= sizeof(MaskOrigin) )
+		{
+			std::memcpy(
+				&Out.Origin, Record.Data.data(), sizeof(MaskOrigin)
+			);
+			Out.HasOrigin = true;
+		}
+
+		Bytes = Bytes.subspan(Size);
+	}
+
+	Out.Tail = 0;
+	if( Bytes.size_bytes() >= sizeof(std::uint32_t) )
+	{
+		Out.Tail = ReadType<std::uint32_t>(Bytes);
+	}
+
+	return true;
+}
+
 } // namespace sai2
+
+
+
+

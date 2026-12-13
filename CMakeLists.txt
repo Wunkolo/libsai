@@ -125,12 +125,22 @@ if( MASTER_PROJECT )
 		sai
 	)
 
+	### Canvas entry structure sample
+	add_executable(
+		CanvasEntries
+		samples/CanvasEntries.cpp
+	)
+	target_link_libraries(
+		CanvasEntries
+		PRIVATE
+		sai
+	)
+
 	### Decryption sample
 	add_executable(
 		Decrypt
 		samples/Decrypt.cpp
 	)
-
 	target_link_libraries(
 		Decrypt
 		PRIVATE
@@ -175,3 +185,5 @@ if( MASTER_PROJECT )
 	)
 
 endif()
+
+
