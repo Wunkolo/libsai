@@ -475,9 +475,96 @@ bool ParseFloatingRegion(
 bool ParseFloatingOrigin(
 	std::span<const std::byte> Data, FloatingOrigin& Out
 );
+
+// Row-strip segment of a "lpix"/"fpix"/"mpix" blob.
+// Control word layout: {u8 0xFF, u8 (Type << 4) | Nibble}
+enum class PixelSegmentType : std::uint8_t
+{
+	Skip  = 0x00, // u16 skip: advance N+1 transparent pixels
+	Color = 0x50, // 8-byte color (16bpc channels): one pixel
+	Data  = 0xA0, // u16 size + size-byte RLE strip (1024 pixels)
+	End   = 0xF0, // End of row
+};
+
+struct PixelRowSegment
+{
+	PixelSegmentType Type;
+	// Low nibble of the control word (position/validation tag)
+	std::uint8_t Nibble;
+	// Skip count for Skip segments, payload size for Data segments
+	std::uint16_t Size;
+	// Payload for Color (8 bytes) and Data (Size bytes) segments
+	std::span<const std::byte> Payload;
+};
+
+// Splits one row strip of a pixel blob into segments. The row span must cover
+// exactly one row from the blob's row stream. `ColorBytes` is the byte size of
+// a Color segment payload: 8 for RGBA 16bpc layer pixels, 2 for single-channel
+// 16bpc mask pixels.
+bool ParsePixelRowSegments(
+	std::span<const std::byte> Row, std::vector<PixelRowSegment>& Out,
+	std::uint8_t ColorBytes = 8
+);
+
+// Infers the row count of a pixel blob from the row-size table
+// (sum(row sizes) must match the payload length).
+bool GuessPixelBlobHeight(
+	std::span<const std::byte> Blob, std::uint32_t& OutHeight
+);
+
+// Decodes a Data-segment RLE strip into BGRA pixels.
+// Returns an empty vector if the strip cannot be decoded.
+std::vector<std::byte> DecodePixelSegment(
+	std::span<const std::byte> Payload, std::uint32_t PixelCount = 1024,
+	std::uint8_t Channels = 4,
+	std::span<const std::uint32_t> PreviousRow = {}
+);
+
 // Parses a "mask" canvas entry.
 // Layout: MaskHeader, then records {u32 tag; u32 size; size bytes payload}
 // terminated by a zero tag, optionally followed by a trailing u32.
 bool ParseMaskBlob(std::span<const std::byte> Blob, MaskBlob& Out);
+
+// Parsed "lpix"/"fpix"/"mpix" pixel blob.
+// The blob is a u32 blob-type followed by a u32 row-size table with `Height`
+// entries (the surrounding layer's Height) and the per-row payload stream.
+struct PixelBlob
+{
+	BlobDataType                   Type;     // Raw or DeltaPixelsCompressed
+	std::span<const std::uint32_t> RowSizes; // Height entries
+	std::span<const std::byte>     Rows;     // Row payload stream
+};
+
+bool ParsePixelBlob(
+	std::span<const std::byte> Blob, std::uint32_t Height, PixelBlob& Out
+);
+
+// Pixel blobs ("lpix"/"fpix"/"mpix") store a grid of 32x32 tiles:
+// - `Height` tile rows, one row stream each
+// - each row stream covers `Width` tile columns
+// - 0x00 segments skip N+1 transparent tiles
+// - 0x50 segments paint one uniform-color tile
+// - 0xA0 segments carry one 1024-pixel (32x32) tile
+constexpr std::uint32_t PixelTileSize   = 32;
+constexpr std::uint32_t PixelTilePixels = PixelTileSize * PixelTileSize;
+
+// Detects the channel count of a pixel blob:
+// 4 = RGBA 16bpc layer pixels, 1 = single-channel 16bpc mask pixels.
+std::uint8_t DetectPixelBlobChannels(std::span<const std::byte> Blob);
+
+// Infers the tile-column count of a pixel blob: every row stream must end at
+// the same tile column. Useful for "mpix" entries that have no layer bounds.
+bool GuessPixelTileWidth(
+	std::span<const std::byte> Blob, std::uint32_t Height,
+	std::uint32_t& OutWidth
+);
+
+// Decodes a pixel blob into a BGRA8 image whose size is
+// (TileWidth * 32) x (TileHeight * 32). Pass Channels = 0 to auto-detect.
+bool DecodePixelBlobToBGRA(
+	std::span<const std::byte> Blob, std::uint32_t TileWidth,
+	std::uint32_t TileHeight, std::vector<std::byte>& OutBGRA,
+	std::uint8_t Channels = 0
+);
 
 } // namespace sai2

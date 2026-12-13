@@ -1276,6 +1276,176 @@ bool ParseFloatingOrigin(
 	return true;
 }
 
+bool ParsePixelRowSegments(
+	std::span<const std::byte> Row, std::vector<PixelRowSegment>& Out,
+	std::uint8_t ColorBytes
+)
+{
+	Out.clear();
+
+	std::span<const std::byte> Bytes = Row;
+	for( ;; )
+	{
+		if( Bytes.size_bytes() < sizeof(std::uint16_t) )
+		{
+			return false;
+		}
+
+		const std::uint16_t Control
+			= ReadType<std::uint16_t>(Bytes);
+		const std::uint8_t Byte0 = std::uint8_t(Control & 0xFFu);
+		const std::uint8_t Byte1 = std::uint8_t(Control >> 8);
+
+		// Control word is always prefixed with 0xFF
+		if( Byte0 != 0xFFu )
+		{
+			return false;
+		}
+
+		PixelRowSegment Segment{};
+		Segment.Nibble = std::uint8_t(Byte1 & 0x0Fu);
+
+		switch( Byte1 & 0xF0u )
+		{
+		case 0x00: // Skip
+		{
+			if( Bytes.size_bytes() < sizeof(std::uint16_t) )
+			{
+				return false;
+			}
+			Segment.Type = PixelSegmentType::Skip;
+			Segment.Size = ReadType<std::uint16_t>(Bytes);
+			break;
+		}
+		case 0x50: // Single color pixel
+		{
+			if( (ColorBytes == 0) || (Bytes.size_bytes() < ColorBytes) )
+			{
+				return false;
+			}
+			Segment.Type    = PixelSegmentType::Color;
+			Segment.Size    = ColorBytes;
+			Segment.Payload = Bytes.first(ColorBytes);
+			Bytes           = Bytes.subspan(ColorBytes);
+			break;
+		}
+		case 0xA0: // RLE strip
+		{
+			if( Bytes.size_bytes() < sizeof(std::uint16_t) )
+			{
+				return false;
+			}
+			Segment.Type = PixelSegmentType::Data;
+			Segment.Size = ReadType<std::uint16_t>(Bytes);
+			if( Bytes.size_bytes() < Segment.Size )
+			{
+				return false;
+			}
+			Segment.Payload = Bytes.first(Segment.Size);
+			Bytes           = Bytes.subspan(Segment.Size);
+			break;
+		}
+		case 0xF0: // End of row
+		{
+			Segment.Type = PixelSegmentType::End;
+			Out.push_back(Segment);
+			return Bytes.size_bytes() == 0;
+		}
+		default:
+			return false;
+		}
+
+		Out.push_back(Segment);
+	}
+}
+
+bool GuessPixelBlobHeight(
+	std::span<const std::byte> Blob, std::uint32_t& OutHeight
+)
+{
+	if( Blob.size_bytes() < (2 * sizeof(std::uint32_t)) )
+	{
+		return false;
+	}
+
+	std::span<const std::byte> Bytes  = Blob;
+	const BlobDataType         Type = ReadType<BlobDataType>(Bytes);
+	if( Type != BlobDataType::Raw && Type != BlobDataType::DeltaPixelsCompressed )
+	{
+		return false;
+	}
+
+	const std::size_t TotalSize = Blob.size_bytes();
+	std::uint64_t     Sum       = 0;
+
+	// Walk the row-size table until the sum accounts for the payload
+	for( std::size_t Row = 1;; ++Row )
+	{
+		const std::size_t TableBytes
+			= sizeof(BlobDataType) + Row * sizeof(std::uint32_t);
+		if( TableBytes > TotalSize )
+		{
+			return false;
+		}
+
+		Sum += ReadType<std::uint32_t>(Bytes);
+
+		const std::uint64_t Payload = TotalSize - TableBytes;
+		const std::uint64_t Diff
+			= (Sum < Payload) ? (Payload - Sum) : (Sum - Payload);
+
+		// Allow a few bytes of trailing padding
+		if( Diff <= 3 )
+		{
+			OutHeight = std::uint32_t(Row);
+			return true;
+		}
+	}
+}
+
+std::vector<std::byte> DecodePixelSegment(
+	std::span<const std::byte> Payload, std::uint32_t PixelCount,
+	std::uint8_t Channels, std::span<const std::uint32_t> PreviousRow
+)
+{
+	if( PixelCount == 0 || Payload.empty() )
+	{
+		return {};
+	}
+
+	std::vector<std::int16_t> Deltas(std::size_t(PixelCount) * 4, 0);
+
+	const std::size_t Consumed = UnpackDeltaRLE16(
+		Payload, Deltas, PixelCount, 4, Channels
+	);
+	if( Consumed == 0 )
+	{
+		return {};
+	}
+
+	std::vector<std::uint32_t> Pixels(PixelCount, 0);
+
+	if( PreviousRow.size() >= PixelCount )
+	{
+		sai2::DeltaUnpackRow16Bpc(
+			Pixels.data(), PreviousRow.data(),
+			reinterpret_cast<const std::uint64_t*>(Deltas.data()), PixelCount
+		);
+	}
+	else
+	{
+		std::vector<std::uint32_t> Zeros(PixelCount, 0);
+		sai2::DeltaUnpackRow16Bpc(
+			Pixels.data(), Zeros.data(),
+			reinterpret_cast<const std::uint64_t*>(Deltas.data()), PixelCount
+		);
+	}
+
+	std::vector<std::byte> Result(PixelCount * sizeof(std::uint32_t));
+	std::memcpy(Result.data(), Pixels.data(), Result.size());
+	return Result;
+}
+
 bool ParseMaskBlob(std::span<const std::byte> Blob, MaskBlob& Out)
 {
 	std::span<const std::byte> Bytes = Blob;
@@ -1336,6 +1506,346 @@ bool ParseMaskBlob(std::span<const std::byte> Blob, MaskBlob& Out)
 	if( Bytes.size_bytes() >= sizeof(std::uint32_t) )
 	{
 		Out.Tail = ReadType<std::uint32_t>(Bytes);
+	}
+
+	return true;
+}
+
+bool ParsePixelBlob(
+	std::span<const std::byte> Blob, std::uint32_t Height, PixelBlob& Out
+)
+{
+	std::span<const std::byte> Bytes = Blob;
+
+	if( Bytes.size_bytes() < sizeof(std::uint32_t) )
+	{
+		return false;
+	}
+
+	const BlobDataType Type = ReadType<BlobDataType>(Bytes);
+
+	if( Type != BlobDataType::Raw && Type != BlobDataType::DeltaPixelsCompressed )
+	{
+		return false;
+	}
+
+	// Per-row byte-size table, one u32 per row of the surrounding layer
+	const std::size_t RowSizesBytes = std::size_t(Height) * sizeof(std::uint32_t);
+	if( Bytes.size_bytes() < RowSizesBytes )
+	{
+		return false;
+	}
+
+	Out.Type = Type;
+	Out.RowSizes = std::span<const std::uint32_t>(
+		reinterpret_cast<const std::uint32_t*>(Bytes.data()), Height
+	);
+	Out.Rows = Bytes.subspan(RowSizesBytes);
+
+	return true;
+}
+
+namespace
+{
+
+// Decodes one Color segment payload into a packed BGRA8 pixel.
+// 4 channels: 8 bytes, 16bpc B,G,R,A little-endian.
+// 1 channel : 2 bytes, treated as white with the given alpha.
+std::uint32_t DecodePixelColor(
+	std::span<const std::byte> Color, std::uint8_t Channels
+)
+{
+	auto ByteAt = [Color](std::size_t Index) -> std::uint32_t
+	{
+		return std::uint32_t(Color[Index]);
+	};
+
+	if( Channels >= 4 && Color.size_bytes() >= 8 )
+	{
+		return (ByteAt(1) << 0) | (ByteAt(3) << 8) | (ByteAt(5) << 16)
+			 | (ByteAt(7) << 24);
+	}
+
+	return 0x00FFFFFFu | (ByteAt(1) << 24);
+}
+
+void FillPixelTile(
+	std::vector<std::byte>& Image, std::uint32_t PixelWidth,
+	std::uint32_t TileX, std::uint32_t TileY, std::uint32_t Pixel
+)
+{
+	const std::size_t Stride = std::size_t(PixelWidth) * 4;
+	for( std::uint32_t Y = 0; Y < PixelTileSize; ++Y )
+	{
+		std::byte* RowPtr
+			= Image.data()
+			  + std::size_t(TileY * PixelTileSize + Y) * Stride
+			  + std::size_t(TileX) * PixelTileSize * 4;
+		for( std::uint32_t X = 0; X < PixelTileSize; ++X )
+		{
+			std::memcpy(RowPtr + std::size_t(X) * 4, &Pixel, 4);
+		}
+	}
+}
+
+// Attempts to parse every row of the blob with the given Color segment size
+// and to decompress every Data segment with the given channel count.
+bool TryPixelChannels(
+	std::span<const std::byte> Blob, std::uint32_t Height,
+	std::uint8_t ColorBytes, std::uint8_t Channels
+)
+{
+	PixelBlob Pixel{};
+	if( !ParsePixelBlob(Blob, Height, Pixel) )
+	{
+		return false;
+	}
+
+	std::size_t Offset = 0;
+	for( std::uint32_t Row = 0; Row < Height; ++Row )
+	{
+		const std::uint32_t RowSize = Pixel.RowSizes[Row];
+		if( Offset + RowSize > Pixel.Rows.size_bytes() )
+		{
+			return false;
+		}
+
+		std::vector<PixelRowSegment> Segments;
+		if( !ParsePixelRowSegments(
+				Pixel.Rows.subspan(Offset, RowSize), Segments, ColorBytes
+			) )
+		{
+			return false;
+		}
+		Offset += RowSize;
+
+		for( const PixelRowSegment& Segment : Segments )
+		{
+			if( Segment.Type != PixelSegmentType::Data )
+			{
+				continue;
+			}
+
+			std::vector<std::int16_t> Deltas(
+				std::size_t(PixelTilePixels) * 4, 0
+			);
+			const std::size_t Consumed = UnpackDeltaRLE16(
+				Segment.Payload, Deltas, PixelTilePixels, 4, Channels
+			);
+			if( Consumed != Segment.Payload.size_bytes() )
+			{
+				return false;
+			}
+		}
+	}
+
+	return true;
+}
+
+} // namespace
+
+std::uint8_t DetectPixelBlobChannels(std::span<const std::byte> Blob)
+{
+	std::uint32_t Height = 0;
+	if( !GuessPixelBlobHeight(Blob, Height) )
+	{
+		return 4;
+	}
+
+	// RGBA 16bpc layer pixels: 8-byte Color segments, 4 input channels
+	if( TryPixelChannels(Blob, Height, 8, 4) )
+	{
+		return 4;
+	}
+
+	// Single-channel 16bpc mask pixels: 2-byte Color segments, 1 channel
+	if( TryPixelChannels(Blob, Height, 2, 1) )
+	{
+		return 1;
+	}
+
+	return 4;
+}
+
+bool GuessPixelTileWidth(
+	std::span<const std::byte> Blob, std::uint32_t Height,
+	std::uint32_t& OutWidth
+)
+{
+	if( Height == 0 )
+	{
+		return false;
+	}
+
+	const std::uint8_t Channels = DetectPixelBlobChannels(Blob);
+
+	PixelBlob Pixel{};
+	if( !ParsePixelBlob(Blob, Height, Pixel) )
+	{
+		return false;
+	}
+
+	std::uint32_t Width = 0;
+	std::size_t   Offset = 0;
+	for( std::uint32_t Row = 0; Row < Height; ++Row )
+	{
+		const std::uint32_t RowSize = Pixel.RowSizes[Row];
+		if( Offset + RowSize > Pixel.Rows.size_bytes() )
+		{
+			return false;
+		}
+
+		std::vector<PixelRowSegment> Segments;
+		if( !ParsePixelRowSegments(
+				Pixel.Rows.subspan(Offset, RowSize), Segments,
+				std::uint8_t(Channels * 2)
+			) )
+		{
+			return false;
+		}
+		Offset += RowSize;
+
+		std::uint32_t RowTiles = 0;
+		for( const PixelRowSegment& Segment : Segments )
+		{
+			RowTiles += (Segment.Type == PixelSegmentType::Skip)
+							? std::uint32_t(Segment.Size) + 1
+							: 1;
+		}
+
+		if( Row == 0 )
+		{
+			Width = RowTiles;
+		}
+		else if( RowTiles != Width )
+		{
+			return false;
+		}
+	}
+
+	OutWidth = Width;
+	return Width != 0;
+}
+
+bool DecodePixelBlobToBGRA(
+	std::span<const std::byte> Blob, std::uint32_t TileWidth,
+	std::uint32_t TileHeight, std::vector<std::byte>& OutBGRA,
+	std::uint8_t Channels
+)
+{
+	if( TileHeight == 0 )
+	{
+		return false;
+	}
+
+	if( TileWidth == 0
+		&& !GuessPixelTileWidth(Blob, TileHeight, TileWidth) )
+	{
+		return false;
+	}
+
+	if( Channels == 0 )
+	{
+		Channels = DetectPixelBlobChannels(Blob);
+	}
+
+	PixelBlob Pixel{};
+	if( !ParsePixelBlob(Blob, TileHeight, Pixel) )
+	{
+		return false;
+	}
+
+	const std::uint32_t PixelWidth  = TileWidth * PixelTileSize;
+	const std::uint32_t PixelHeight = TileHeight * PixelTileSize;
+	const std::size_t   Stride      = std::size_t(PixelWidth) * 4;
+
+	OutBGRA.assign(std::size_t(PixelWidth) * PixelHeight * 4, std::byte{0});
+
+	std::size_t Offset = 0;
+	for( std::uint32_t TileY = 0; TileY < TileHeight; ++TileY )
+	{
+		const std::uint32_t RowSize = Pixel.RowSizes[TileY];
+		if( Offset + RowSize > Pixel.Rows.size_bytes() )
+		{
+			return false;
+		}
+
+		std::vector<PixelRowSegment> Segments;
+		if( !ParsePixelRowSegments(
+				Pixel.Rows.subspan(Offset, RowSize), Segments,
+				std::uint8_t(Channels * 2)
+			) )
+		{
+			return false;
+		}
+		Offset += RowSize;
+
+		std::uint32_t TileX = 0;
+		for( const PixelRowSegment& Segment : Segments )
+		{
+			switch( Segment.Type )
+			{
+			case PixelSegmentType::Skip:
+			{
+				TileX += std::uint32_t(Segment.Size) + 1;
+				break;
+			}
+			case PixelSegmentType::Color:
+			{
+				if( TileX >= TileWidth )
+				{
+					return false;
+				}
+				FillPixelTile(
+					OutBGRA, PixelWidth, TileX, TileY,
+					DecodePixelColor(Segment.Payload, Channels)
+				);
+				++TileX;
+				break;
+			}
+			case PixelSegmentType::Data:
+			{
+				if( TileX >= TileWidth )
+				{
+					return false;
+				}
+
+				const std::vector<std::byte> Decoded = DecodePixelSegment(
+					Segment.Payload, PixelTilePixels, Channels
+				);
+				if( Decoded.size() < std::size_t(PixelTilePixels) * 4 )
+				{
+					return false;
+				}
+
+				const std::byte* TilePixels = Decoded.data();
+				for( std::uint32_t Y = 0; Y < PixelTileSize; ++Y )
+				{
+					std::byte* RowPtr
+						= OutBGRA.data()
+						  + std::size_t(TileY * PixelTileSize + Y) * Stride
+						  + std::size_t(TileX) * PixelTileSize * 4;
+					std::memcpy(
+						RowPtr,
+						TilePixels + std::size_t(Y) * PixelTileSize * 4,
+						std::size_t(PixelTileSize) * 4
+					);
+				}
+				++TileX;
+				break;
+			}
+			case PixelSegmentType::End:
+			{
+				break;
+			}
+			}
+		}
+
+		// Every tile row must describe exactly TileWidth tiles
+		if( TileX != TileWidth )
+		{
+			return false;
+		}
 	}
 
 	return true;

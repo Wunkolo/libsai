@@ -67,6 +67,20 @@ std::string Utf16ToUtf8(std::u16string_view Text)
 	return Result;
 }
 
+const char* BlobTypeName(sai2::BlobDataType Type)
+{
+	switch( Type )
+	{
+	case sai2::BlobDataType::Raw:
+		return "raw";
+	case sai2::BlobDataType::DeltaPixelsCompressed:
+		return "dpcm";
+	case sai2::BlobDataType::Jssf:
+		return "jssf";
+	default:
+		return "?";
+	}
+}
 } // namespace
 
 int main(int argc, char* argv[])
@@ -149,9 +163,11 @@ int main(int argc, char* argv[])
 		sai2::MaskBlob Mask{};
 		const bool     MaskOk = sai2::ParseMaskBlob(MaskBytes, Mask);
 		std::printf(
-			"mask=%d pos=(%d,%d) tiles=%ux%u origin=(%d,%d)\n",
+			"mask=%d pos=(%d,%d) tiles=%ux%u px=%ux%u origin=(%d,%d)\n",
 			MaskOk, Mask.Header.X, Mask.Header.Y, Mask.Header.Width,
-			Mask.Header.Height, Mask.Origin.X, Mask.Origin.Y
+			Mask.Header.Height, Mask.Header.Width * sai2::PixelTileSize,
+			Mask.Header.Height * sai2::PixelTileSize, Mask.Origin.X,
+			Mask.Origin.Y
 		);
 
 		const std::array<std::byte, 24> LmskBytes = {
@@ -177,10 +193,12 @@ int main(int argc, char* argv[])
 		const bool LmskIdsOk
 			= sai2::ParseLayerMaskIds(LmskBytes, LayerMaskIds);
 		std::printf(
-			"lmsk=%d id=0x%X pos=(%d,%d) tiles=%ux%u "
+			"lmsk=%d id=0x%X pos=(%d,%d) tiles=%ux%u px=%ux%u "
 			"defaultOpaque=%u enabled=%u linked=%u ids=%zu lmor=%d(%d,%d)\n",
 			LmskOk, LayerMask.LayerID, LayerMask.X, LayerMask.Y,
 			LayerMask.Width, LayerMask.Height,
+			LayerMask.Width * sai2::PixelTileSize,
+			LayerMask.Height * sai2::PixelTileSize,
 			unsigned(LayerMask.DefaultOpaque != 0),
 			unsigned(LayerMask.Enabled != 0), unsigned(LayerMask.Linked != 0),
 			LmskIdsOk ? LayerMaskIds.size() : 0, LmorOk, LayerMaskOrigin.X,
@@ -305,9 +323,11 @@ int main(int argc, char* argv[])
 					MaskHeights[Entry.LayerID] = Mask.Header.Height;
 					std::printf(
 						"  mask version=%u pos=(%d,%d) tiles size=%ux%u "
-						"records=%zu tail=0x%X\n",
+						"(%ux%u px) records=%zu tail=0x%X\n",
 						Mask.Header.Version, Mask.Header.X, Mask.Header.Y,
 						Mask.Header.Width, Mask.Header.Height,
+						Mask.Header.Width * sai2::PixelTileSize,
+						Mask.Header.Height * sai2::PixelTileSize,
 						Mask.Records.size(), Mask.Tail
 					);
 					if( Mask.HasOrigin )
@@ -436,10 +456,12 @@ int main(int argc, char* argv[])
 							MaskHeights[Mask.LayerID] = Mask.Height;
 							std::printf(
 								"      lmsk id=0x%08X (parent 0x%08X) "
-								"pos=(%d,%d) tiles=%ux%u "
+								"pos=(%d,%d) tiles=%ux%u (%ux%u px) "
 								"defaultOpaque=%u enabled=%u linked=%u\n",
 								Mask.LayerID, Descriptor.LayerID, Mask.X,
 								Mask.Y, Mask.Width, Mask.Height,
+								Mask.Width * sai2::PixelTileSize,
+								Mask.Height * sai2::PixelTileSize,
 								unsigned(Mask.DefaultOpaque != 0),
 								unsigned(Mask.Enabled != 0),
 								unsigned(Mask.Linked != 0)
@@ -544,6 +566,224 @@ int main(int argc, char* argv[])
 					}
 				}
 			}
+			return true;
+		}
+	);
+
+	std::printf("== pixel / mask blobs ==\n");
+	sai2::IterateCanvasData(
+		FileData,
+		[&Layers, &MaskHeights, &MaskWidths, &FloatingHeights,
+		 &FloatingWidths](
+			const sai2::CanvasHeader& Header, const sai2::CanvasEntry& Entry,
+			std::span<const std::byte> Bytes
+		) {
+			(void)Header;
+
+			if( Entry.Type != sai2::CanvasDataType::LayerPixels
+				&& Entry.Type != sai2::CanvasDataType::FPixels
+				&& Entry.Type != sai2::CanvasDataType::MaskPixels )
+			{
+				return true;
+			}
+
+			std::uint32_t Height = 0;
+			auto          It     = Layers.find(Entry.LayerID);
+			if( It != Layers.end() )
+			{
+				Height = It->second.Height;
+			}
+			if( Height == 0 )
+			{
+				auto MaskIt = MaskHeights.find(Entry.LayerID);
+				if( MaskIt != MaskHeights.end() )
+				{
+					Height = MaskIt->second;
+				}
+			}
+			if( Height == 0 )
+			{
+				auto FloatingIt = FloatingHeights.find(Entry.LayerID);
+				if( FloatingIt != FloatingHeights.end() )
+				{
+					Height = FloatingIt->second;
+				}
+			}
+
+			std::uint32_t TileWidth = 0;
+			if( It != Layers.end() )
+			{
+				TileWidth = It->second.Width;
+			}
+			if( TileWidth == 0 )
+			{
+				auto MaskWidthIt = MaskWidths.find(Entry.LayerID);
+				if( MaskWidthIt != MaskWidths.end() )
+				{
+					TileWidth = MaskWidthIt->second;
+				}
+			}
+			if( TileWidth == 0 )
+			{
+				auto FloatingWidthIt = FloatingWidths.find(Entry.LayerID);
+				if( FloatingWidthIt != FloatingWidths.end() )
+				{
+					TileWidth = FloatingWidthIt->second;
+				}
+			}
+
+			bool Guessed = false;
+			if( Height == 0 )
+			{
+				Guessed = sai2::GuessPixelBlobHeight(Bytes, Height);
+				if( !Guessed )
+				{
+					std::printf(
+						"%.4s id=%08X: cannot determine row count\n",
+						reinterpret_cast<const char*>(&Entry.Type), Entry.LayerID
+					);
+					return true;
+				}
+			}
+
+			sai2::PixelBlob Pixel{};
+			if( !sai2::ParsePixelBlob(Bytes, Height, Pixel) )
+			{
+				std::printf(
+					"%.4s id=%08X: pixel parse failed\n",
+					reinterpret_cast<const char*>(&Entry.Type), Entry.LayerID
+				);
+				return true;
+			}
+
+			std::size_t Offset = 0;
+			std::size_t SkipSegments = 0;
+			std::size_t ColorSegments = 0;
+			std::size_t DataSegments = 0;
+			std::size_t BadRows = 0;
+			std::size_t DecodedPixels = 0;
+			std::size_t NonZeroPixels = 0;
+			std::uint32_t FirstPixel = 0;
+
+			// Mask pixels are single-channel 16bpc (2-byte color), layer
+			// pixels are RGBA 16bpc (8-byte color)
+			const std::uint8_t ColorBytes
+				= MaskHeights.count(Entry.LayerID) ? 2 : 8;
+
+			for( std::uint32_t Row = 0; Row < Height; ++Row )
+			{
+				const std::uint32_t RowSize = Pixel.RowSizes[Row];
+				if( Offset + RowSize > Pixel.Rows.size_bytes() )
+				{
+					++BadRows;
+					break;
+				}
+
+				std::span<const std::byte> RowData
+					= Pixel.Rows.subspan(Offset, RowSize);
+				Offset += RowSize;
+
+				std::vector<sai2::PixelRowSegment> Segments;
+				if( !sai2::ParsePixelRowSegments(RowData, Segments, ColorBytes) )
+				{
+					++BadRows;
+					continue;
+				}
+
+				for( const sai2::PixelRowSegment& Segment : Segments )
+				{
+					switch( Segment.Type )
+					{
+					case sai2::PixelSegmentType::Skip:
+						++SkipSegments;
+						break;
+					case sai2::PixelSegmentType::Color:
+						++ColorSegments;
+						break;
+					case sai2::PixelSegmentType::End:
+						break;
+					case sai2::PixelSegmentType::Data:
+					{
+						++DataSegments;
+						if( DataSegments != 1 )
+						{
+							break;
+						}
+
+						const std::vector<std::byte> Decoded
+							= sai2::DecodePixelSegment(
+								Segment.Payload, 1024, 4
+							);
+						if( Decoded.empty() )
+						{
+							break;
+						}
+
+						DecodedPixels = Decoded.size() / 4;
+						const std::uint32_t* Pixels
+							= reinterpret_cast<const std::uint32_t*>(
+								Decoded.data()
+							);
+						FirstPixel = Pixels[0];
+						for( std::size_t i = 0; i < DecodedPixels; ++i )
+						{
+							NonZeroPixels += (Pixels[i] != 0);
+						}
+						break;
+					}
+					}
+				}
+			}
+
+			std::printf(
+				"%.4s id=%08X: type=%s rows=%u%s segs(skip/color/data)=%zu/%zu/"
+				"%zu bad=%zu",
+				reinterpret_cast<const char*>(&Entry.Type), Entry.LayerID,
+				BlobTypeName(Pixel.Type), Height,
+				Guessed ? " (guessed)" : "", SkipSegments, ColorSegments,
+				DataSegments, BadRows
+			);
+
+			if( DecodedPixels != 0 )
+			{
+				std::printf(
+					" first-strip: pixels=%zu nonzero=%zu first=%08X",
+					DecodedPixels, NonZeroPixels, FirstPixel
+				);
+			}
+
+			const std::uint8_t Channels
+				= sai2::DetectPixelBlobChannels(Bytes);
+			std::printf(" channels=%u", Channels);
+
+			if( Height != 0 )
+			{
+				std::vector<std::byte> Image;
+				if( sai2::DecodePixelBlobToBGRA(
+						Bytes, TileWidth, Height, Image, Channels
+					) )
+				{
+					std::size_t NonZeroAlpha = 0;
+					for( std::size_t i = 3; i < Image.size(); i += 4 )
+					{
+						if( Image[i] != std::byte{0} )
+						{
+							++NonZeroAlpha;
+						}
+					}
+					std::printf(
+						" image=%ux%u nonzero-alpha=%zu",
+						TileWidth * sai2::PixelTileSize,
+						Height * sai2::PixelTileSize, NonZeroAlpha
+					);
+				}
+				else
+				{
+					std::printf(" image=decode-failed");
+				}
+			}
+			std::printf("\n");
+
 			return true;
 		}
 	);
